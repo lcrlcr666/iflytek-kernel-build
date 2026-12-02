@@ -106,9 +106,25 @@ jobs:
         run: |
           set -e
           cd kernel
-          # 方式一：树内（推荐，避免 Kbuild 的 git 检查问题）
-          # drivers/kernelsu -> ../BakaSU/kernel 的形式在 CI 里用真实目录更稳
-          cp -r ../bakasu/kernel drivers/kernelsu
+          # BakaSU 的 Kbuild 里有一道硬性检查：
+          #   LOCAL_GIT_EXISTS := $(shell test -e $(KSU_SRC)/../.git ...)
+          #   ifeq ($(LOCAL_GIT_EXISTS),0)
+          #       $(error You should use BakaSU as a git submodule instead of copying code directly)
+          # 它用 KSU_SRC/../.git 判断"是不是以 submodule 形式存在"。
+          # 直接 cp 进去的话 KSU_SRC/.. 就是 drivers/，那里没有 .git。
+          #
+          # 两种解法：
+          #   a) 按 submodule 布局放：把 BakaSU 整个仓库放到 kernel/BakaSU/，
+          #      再让 drivers/kernelsu 指向它（原仓库 tca 就是这么做的 symlink）
+          #   b) 在 Kbuild 里绕过这道检查
+          # 这里用 (a) 的等价做法：把仓库放到 kernel/BakaSU（带 .git），
+          # 然后 drivers/kernelsu 做成符号链接 —— 但 Kbuild 里 KSU_SRC 用的是
+          # realpath，会解析到真实目录，所以还要保证真实目录的父级有 .git。
+          #
+          # 最稳妥：把驱动目录放在 kernel/KernelSU-<name>/kernel，
+          # 并在 drivers/kernelsu 放一个指向它的 symlink（与原仓库一致）。
+          cp -r ../bakasu ./BakaSU
+          ln -sfn ../BakaSU/kernel drivers/kernelsu
 
           # 注册到 drivers/Makefile 与 Kconfig
           if ! grep -q 'kernelsu' drivers/Makefile; then
@@ -120,7 +136,12 @@ jobs:
           echo "=== 注册结果 ==="
           tail -3 drivers/Makefile
           tail -2 drivers/Kconfig
-          ls drivers/kernelsu | head
+          echo "=== symlink 校验 ==="
+          ls -ld drivers/kernelsu
+          test -f drivers/kernelsu/Kbuild && echo "Kbuild 可达: OK"
+          test -d BakaSU/.git && echo "BakaSU/.git 存在: OK"
+          # Kbuild 用 KSU_SRC/../.git 判断；KSU_SRC 经 realpath 解析后是
+          # kernel/BakaSU/kernel，其父级 kernel/BakaSU 正好有 .git ⇒ 检查通过
 
       - name: Configure KSU options
         run: |
