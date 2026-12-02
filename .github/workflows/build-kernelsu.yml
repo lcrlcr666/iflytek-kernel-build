@@ -162,25 +162,36 @@ jobs:
           export KBUILD_BUILD_USER=builder
           export KBUILD_BUILD_HOST=github-actions
 
-          # 老内核 + 现代 GCC 的兼容问题：新版 GCC 引入了很多旧代码没考虑过的警告，
-          # 而这些内核树普遍开了 -Werror 或把某些警告当错误处理。
-          # -Wdangling-pointer 是 GCC 12+ 新增的，在 5.10/4.14 的 list.h 里必然触发。
-          KCFLAGS="-Wno-error -Wno-dangling-pointer -Wno-array-bounds \
-          -Wno-stringop-overflow -Wno-stringop-overread -Wno-maybe-uninitialized \
-          -Wno-attribute-alias -Wno-missing-attributes -Wno-address-of-packed-member"
+          # 老内核 + 现代 GCC 的兼容问题，两类拦截：
+          #   1) 内核树里的 "error, forbidden warning" 机制 —— 由某个脚本把指定警告
+          #      提升为错误（见 kernel/scripts 或 Makefile 里的 -Werror 相关逻辑）
+          #   2) GCC 新增的警告在旧代码上必然触发（-Warray-compare / -Wdangling-pointer 等）
+          # 因此既要关掉这些新警告，也要绕过 forbidden-warning 检查。
+          KCFLAGS="-Wno-error -Wno-array-compare -Wno-dangling-pointer \
+          -Wno-array-bounds -Wno-stringop-overflow -Wno-stringop-overread \
+          -Wno-maybe-uninitialized -Wno-attribute-alias -Wno-missing-attributes \
+          -Wno-address-of-packed-member -Wno-zero-length-bounds \
+          -Wno-designated-init -Wno-discarded-qualifiers -Wno-incompatible-pointer-types"
           export KCFLAGS
 
-          make -j"$(nproc)" "${{ inputs.defconfig }}"
+          # 找到并禁用 forbidden-warning 提升逻辑（各分支实现不同，尽力而为）
+          echo "=== 查找 forbidden warning 机制 ==="
+          grep -rIl 'forbidden warning' --include='*.sh' --include='Makefile*' --include='*.py' . 2>/dev/null | head -5 || true
+          sed -i 's/error, forbidden warning/warning (downgraded)/g' scripts/*.sh 2>/dev/null || true
+          sed -i 's/error, forbidden warning/warning (downgraded)/g' Makefile scripts/Makefile* 2>/dev/null || true
+
+          export WERROR=0
+          make -j"$(nproc)" WERROR=0 KCFLAGS="$KCFLAGS" "${{ inputs.defconfig }}"
 
           echo "=== .config 实际值 ==="
           grep -E 'CONFIG_KSU|CONFIG_MODULES|CONFIG_MODULE_SIG' .config || true
 
           if [ "${{ inputs.lkm }}" = "true" ]; then
-            make -j"$(nproc)" modules
+            make -j"$(nproc)" WERROR=0 KCFLAGS="$KCFLAGS" modules
             echo "=== 产物 ==="
-            find . -name 'kernelsu.ko' -o -name '*.ko' | head -20
+            find . -name 'kernelsu.ko' | head -5
           else
-            make -j"$(nproc)" Image.gz dtbs
+            make -j"$(nproc)" WERROR=0 KCFLAGS="$KCFLAGS" Image.gz dtbs
             echo "=== 产物 ==="
             ls -la arch/arm64/boot/Image.gz 2>/dev/null || ls -la arch/arm64/boot/Image
           fi
