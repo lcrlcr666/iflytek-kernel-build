@@ -69,18 +69,12 @@ jobs:
           cd kernel
           git remote add origin "$KERNEL_REPO"
           git config core.sparseCheckout true
-          # 只要 arm64 相关 + 构建系统
-          cat > .git/info/sparse-checkout <<'EOF'
-          /*
-          !/android_9_kernel_*
-          !/android_12_uboot_*
-          !/android_9_uboot_*
-          !/.git
-          EOF
+          # 排除 uboot 与 android9 分支无关内容，只拉当前分支
+          printf '%s\n' '/*' '!/.git' > .git/info/sparse-checkout
           git fetch --depth 1 origin "${{ inputs.branch }}"
           git checkout FETCH_HEAD
           echo "=== kernel version ==="
-          head -5 Makefile | grep -E 'VERSION|PATCHLEVEL|SUBLEVEL'
+          head -5 Makefile | grep -E 'VERSION|PATCHLEVEL|SUBLEVEL' || true
           du -sh .
 
       - name: Fetch BakaSU (KernelSU kernel module sources)
@@ -139,22 +133,20 @@ jobs:
 
           if [ "${{ inputs.lkm }}" = "true" ]; then
             echo "==> 配置为 LKM（CONFIG_KSU=m）"
-            # 5.10 = GKI2 ⇒ tracepoint hook 受支持，且 !m 的限制不适用于 tracepoint
-            cat >> "$DEF" <<'EOF'
-CONFIG_KSU=m
-CONFIG_KSU_TRACEPOINT_HOOK=y
-CONFIG_KSU_MULTI_MANAGER_SUPPORT=y
-EOF
+            # 5.10 = GKI2 ⇒ tracepoint hook 受支持（manual hook 才有 !m 限制）
+            printf '%s\n' \
+              'CONFIG_KSU=m' \
+              'CONFIG_KSU_TRACEPOINT_HOOK=y' \
+              'CONFIG_KSU_MULTI_MANAGER_SUPPORT=y' >> "$DEF"
           else
             echo "==> 配置为内联（CONFIG_KSU=y + manual hook）"
-            cat >> "$DEF" <<'EOF'
-CONFIG_KSU=y
-CONFIG_KSU_MANUAL_HOOK=y
-CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y
-CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y
-CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y
-CONFIG_KSU_MULTI_MANAGER_SUPPORT=y
-EOF
+            printf '%s\n' \
+              'CONFIG_KSU=y' \
+              'CONFIG_KSU_MANUAL_HOOK=y' \
+              'CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y' \
+              'CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y' \
+              'CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y' \
+              'CONFIG_KSU_MULTI_MANAGER_SUPPORT=y' >> "$DEF"
           fi
 
           echo "=== 追加后 ==="
