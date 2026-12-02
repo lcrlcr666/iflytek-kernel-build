@@ -162,8 +162,14 @@ jobs:
           export KBUILD_BUILD_USER=builder
           export KBUILD_BUILD_HOST=github-actions
 
-          # thin LTO / CFI 需要 clang；这里优先用 GCC，若不支持再回退
-          # （RK3588S 的两个候选 defconfig 均无 LTO/CFI，可直接 GCC）
+          # 老内核 + 现代 GCC 的兼容问题：新版 GCC 引入了很多旧代码没考虑过的警告，
+          # 而这些内核树普遍开了 -Werror 或把某些警告当错误处理。
+          # -Wdangling-pointer 是 GCC 12+ 新增的，在 5.10/4.14 的 list.h 里必然触发。
+          KCFLAGS="-Wno-error -Wno-dangling-pointer -Wno-array-bounds \
+          -Wno-stringop-overflow -Wno-stringop-overread -Wno-maybe-uninitialized \
+          -Wno-attribute-alias -Wno-missing-attributes -Wno-address-of-packed-member"
+          export KCFLAGS
+
           make -j"$(nproc)" "${{ inputs.defconfig }}"
 
           echo "=== .config 实际值 ==="
