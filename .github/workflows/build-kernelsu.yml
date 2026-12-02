@@ -300,8 +300,19 @@ jobs:
           if [ "${{ inputs.lkm }}" = "true" ]; then
             KO=$(find kernel -name 'kernelsu.ko' | head -1)
             if [ -z "$KO" ]; then echo "::error::kernelsu.ko 未生成"; exit 1; fi
-            cp "$KO" "out/$(uname -r)_kernelsu.ko" 2>/dev/null || cp "$KO" out/kernelsu.ko
+            # 用目标内核版本命名，而不是 CI runner 的宿主内核版本
+            # （runner 的 uname -r 是 7.0.0-aws 之类，对使用者毫无意义）
+            KVER=$(sed -n 's/^VERSION = //p;' kernel/Makefile | head -1)
+            PLAIN=$(sed -n 's/^PATCHLEVEL = //p;' kernel/Makefile | head -1)
+            SUB=$(sed -n 's/^SUBLEVEL = //p;' kernel/Makefile | head -1)
+            NAME="${{ inputs.defconfig }}_linux${KVER}.${PLAIN}.${SUB}_kernelsu.ko"
+            cp "$KO" "out/$NAME"
+            echo "=== 产物 ==="
             ls -la out/
+            echo "=== vermagic 校验 ==="
+            strings "out/$NAME" | grep -m1 '^vermagic=' || true
+            echo "=== 架构校验 ==="
+            file "out/$NAME" 2>/dev/null || true
           else
             IMG=$(ls kernel/arch/arm64/boot/Image.gz 2>/dev/null || ls kernel/arch/arm64/boot/Image)
             cp "$IMG" out/
