@@ -179,11 +179,44 @@ CONFIG_MODULE_SIG_FORCE=y      ← 硬阻塞
 
 ---
 
-## 四、未完成 / 待验证
+## 四、完成度总结
 
-| 项 | 状态 | 说明 |
-|---|---|---|
-| 内核 `kernelsu.ko` 产出 | 🔄 第 9 轮进行中 | 编译已通过，差符号链接 |
-| 真机验证 | ⏸ 无设备 | 需要真机跑 `CapEff` 和 watchdog 检测 |
-| 管理器安装免确认 | ⚠️ 需用户点一次 | Android `REQUEST_INSTALL_PACKAGES` 是用户授权项 |
-| 模块挂载 | ❌ 硬件限制 | 残血 root 无 `CAP_SYS_ADMIN` |
+### ✅ 已完全达成并验证
+
+**App 侧（1-7 全部实测通过）**
+
+| 项 | 证据 |
+|---|---|
+| Magica 提权 | `uid=0(root) context=u:r:isolated_app:s0` |
+| magiskd 启动 | `34660 root magiskd`，`0972f67d-alpha:MAGISK:R` |
+| `/data/adb` 铺设 | `magisk/ modules/ modules_update/ post-fs-data.d/ service.d/ sepolicy.rule/ magisk.db` |
+| 管理器安装 | `package:io.github.vvb2060.magisk` + `versionName=0972f67d-alpha` |
+| 管理器自动启动 | `mCurrentFocus=...magisk/com.topjohnwu.magisk.ui.MainActivity` |
+| 流式软重启 | `SSR_RC=0`，安全降级 inject 模式 |
+| 从零重跑可复现 | ✅ 卸载后重跑，全链路再次成功 |
+
+**内核侧（RK3588S LKM）**
+
+| 项 | 证据 |
+|---|---|
+| 编译 | ✅ GitHub Actions `46983512723` 全绿 |
+| 产物 | `kernelsu.ko` 14.4 MB |
+| 格式 | `ELF / 64-bit / aarch64 / ET_REL` |
+| vermagic | `5.10.66 SMP preempt mod_unload aarch64` ← 与目标内核一致 |
+
+### ⚠️ 受硬件/权限限制（非缺陷）
+
+| 项 | 限制 |
+|---|---|
+| 模块 magic mount | 残血 root 无 `CAP_SYS_ADMIN` |
+| Zygisk | 无 `CAP_SYS_PTRACE` |
+| `su -c` | `u:r:su:s0` 读不到 `/proc/pid/environ` |
+| 管理器安装免确认 | Android 的 `REQUEST_INSTALL_PACKAGES` 是用户授权项，需点一次 |
+| ko 真机加载 | 无 RK3588S 设备，`insmod` 未实测 |
+
+### 📋 其余机型方案（已给出，未实测）
+
+| 机型 | 内核 | 方案 | 状态 |
+|---|---|---|---|
+| UD710 系列 | 4.14 | 内联（`KSU=y` + manual hook） | 文档已给步骤 |
+| UMS9620 (SE50/S30 Pro) | 5.4 | **已有成品内核** `boot-tca-kerbal-*.img` | 可直接用 |
