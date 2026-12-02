@@ -1,23 +1,5 @@
 name: Build kernelsu.ko for iFlytek kernels
 
-# 为讯飞学习机内核构建 KernelSU/BakaSU 内核模块（LKM）。
-#
-# 依据调研结论：
-#   · RK3588S (Android 12, Linux 5.10.66, GKI android12-5.10)
-#       → 唯一在 Kconfig 语义上支持 CONFIG_KSU=m 的分支
-#         （5.10 = GKI2，tracepoint hook 受支持）
-#         ⇒ 本工作流的主要目标
-#   · UD710 (Android 9, Linux 4.14.98, 非 GKI)
-#       → 4.14 没有 tracepoint hook；manual hook 又被 `depends on KSU != m`
-#         禁止与模块共存 ⇒ LKM 不可行，只能内联（见 docs/INLINE_INTEGRATION.md）
-#   · UMS9620 (tca-cycle-kernel, Linux 5.4.210)
-#       → 5.4 属 GKI 1.0；tracepoint hook 要求 5.10+，manual hook 同样与 m 冲突
-#         ⇒ 仓库里已有内联成品内核（boot-tca-kerbal-*.img），直接用，不必再编
-#
-# 用法：
-#   1. 手动触发（workflow_dispatch）
-#   2. 或调用（workflow_call）传入 kmi / branch
-
 on:
   workflow_dispatch:
     inputs:
@@ -228,3 +210,22 @@ EOF
           path: out/*
           if-no-files-found: error
           retention-days: 30
+
+
+# 为讯飞学习机内核构建 KernelSU/BakaSU 内核模块（LKM）。
+#
+# 依据调研结论：
+#   · RK3588S (Android 12, Linux 5.10.66, GKI android12-5.10)
+#       → 唯一在 Kconfig 语义上支持 CONFIG_KSU=m 的分支
+#         （5.10 = GKI2，tracepoint hook 受支持）
+#         ⇒ 本工作流的主要目标
+#   · UD710 (Android 9, Linux 4.14.98, 非 GKI)
+#       → 4.14 没有 tracepoint hook；manual hook 又被 `depends on KSU != m`
+#         禁止与模块共存 ⇒ LKM 不可行，只能内联（见 docs/INLINE_INTEGRATION.md）
+#   · UMS9620 (tca-cycle-kernel, Linux 5.4.210)
+#       → 5.4 属 GKI 1.0；tracepoint hook 要求 5.10+，manual hook 同样与 m 冲突
+#         ⇒ 仓库里已有内联成品内核（boot-tca-kerbal-*.img），直接用，不必再编
+#
+# 用法：
+#   1. 手动触发（workflow_dispatch）
+#   2. 或调用（workflow_call）传入 kmi / branch
