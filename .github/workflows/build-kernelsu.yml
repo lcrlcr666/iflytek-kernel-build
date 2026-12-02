@@ -189,6 +189,16 @@ jobs:
           -Wno-shift-negative-value -Wno-enum-conversion"
           export KCFLAGS
 
+          # 这个内核树用 -std=gnu89（5.10 时代默认），但原厂代码里混入了 C99 的
+          # for-loop 声明式写法。厂商用旧 GCC 编能过（宽松），现代 GCC 严了。
+          # 直接改 Makefile 里的 -std，比通过 KCFLAGS 更可靠（后者可能被覆盖）。
+          if grep -q 'std=gnu89' Makefile; then
+            echo "=== 放宽 C 标准：gnu89 -> gnu11 ==="
+            sed -i 's/-std=gnu89/-std=gnu11/g' Makefile
+            grep -n 'std=gnu' Makefile || true
+          fi
+          export KCFLAGS
+
           echo "=== 确认 wrapper 已移除 ==="
           ls scripts/gcc-wrapper.py* 2>/dev/null || echo "(wrapper 不存在)"
 
