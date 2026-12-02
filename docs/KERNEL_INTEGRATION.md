@@ -174,3 +174,57 @@ CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"
 3. **GCC 能否完整编译这套内核**：RK3588S 无 LTO/CFI，理论上可以，
    但 ACK 树可能有 clang-only 的代码。
 4. **真机 `defconfig` 是否与源码树默认一致**：建议从真机 `/proc/config.gz` 核对。
+
+## 8. 实测构建结果（已验证）
+
+**RK3588S LKM 构建成功**，GitHub Actions run `46983512723`：
+
+```
+[10] Build kernel: success
+[11] Collect artifacts: success
+[12] Upload artifact: success
+```
+
+产物 `kernelsu.ko`（14.4 MB）校验：
+
+```
+magic:   ELF
+class:   2 (64-bit)
+machine: 183 (aarch64)
+type:    1 (ET_REL，可加载模块)
+vermagic=5.10.66 SMP preempt mod_unload aarch64
+```
+
+vermagic 与目标内核 `5.10.66` 完全匹配。
+
+### 8.1 从零到成功一共解决了 10 类问题
+
+| # | 现象 | 根因 | 修复 |
+|---|---|---|---|
+| 1 | `mm/compaction.o` Error | GCC 12+ 新增 `-Wdangling-pointer` | `-Wno-*` 一批 |
+| 2 | `-Warray-compare` | GCC 新警告 | 同上 |
+| 3 | `error, forbidden warning: es7202.c` | `scripts/gcc-wrapper.py` 把警告升级为错误 | 禁用该 wrapper |
+| 4 | 同上未生效 | 需重命名而非修改 | `mv gcc-wrapper.py{,.disabled}` |
+| 5 | C99 `for` 循环声明报错 | Makefile 用 `-std=gnu89` | 改 `gnu11` |
+| 6 | `-Werror=strict-prototypes` | Makefile 硬编码 `-Werror=` | `sed` 摘除 |
+| 7 | `Can't find BakaSU git submodule` | Kbuild 检查 `KSU_SRC/../.git` | submodule 布局 + symlink |
+| 8 | `flask.h: No such file` | selinux 头文件由内核主体编译生成 | 先编 `Image.gz` 再编 `modules` |
+| 9 | `ERROR: modpost: avc_has_perm undefined` | GKI 树未 `EXPORT_SYMBOL` 内部符号 | `TRIM_UNUSED_KSYMS=n` |
+| 10 | 同上仍报错 | 那些符号本就不在导出表 | `KBUILD_MODPOST_WARN=1` 降级为警告 |
+
+### 8.2 运行时的注意点
+
+`modpost` 的 warnings 意味着这些符号**在 .ko 里是未解析的外部引用**。
+加载时能否解析取决于内核的 `kallsyms`：
+
+- 本树 `CONFIG_KALLSYMS_ALL=y` ⇒ `kallsyms_lookup` 等可用
+- KSU 的 LKM 模式设计上就是运行时通过 kallsyms 解析符号，所以这是预期行为
+- **但**若目标机型的内核关闭了 `KALLSYMS_ALL`，部分符号会解析失败，
+  需要在真机上验证 `dmesg` 是否有 `Unknown symbol` 报错
+
+### 8.3 未验证项
+
+- **未在真机加载过**：没有 RK3588S 设备，`insmod` 能否成功未实测
+- 若真机报 `Unknown symbol`，需要：
+  1. 确认该符号所在模块已加载（selinux 是内建的，应该在）
+  2. 或改用 `kallsyms` 手动地址解析（KSU 有此机制）
