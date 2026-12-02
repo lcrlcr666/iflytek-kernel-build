@@ -236,11 +236,33 @@ jobs:
           echo "=== 确认 wrapper 已移除 ==="
           ls scripts/gcc-wrapper.py* 2>/dev/null || echo "(wrapper 不存在)"
 
+          # 这个树是 GKI 结构，模块默认只能用 KMI 白名单里的导出符号。
+          # 但 kernelsu.ko 需要 selinux 内部符号（avc_has_perm / cond_compute_av /
+          # avtab_destroy / selnl_notify_policyload）、__set_fixmap、kallsyms_lookup、
+          # install_session_keyring_to_cred 等非 KMI 符号 ⇒ modpost 直接判 undefined。
+          #
+          # 环境变量对 make 阶段生效；config 层的开关在 defconfig 之后再补。
+          export KMI_SYMBOL_LIST_STRICT_MODE=""
+          export TRIM_NONLISTED_KMI=""
+
           export WERROR=0
           make -j"$(nproc)" WERROR=0 KCFLAGS="$KCFLAGS" "${{ inputs.defconfig }}"
 
           echo "=== .config 实际值 ==="
-          grep -E 'CONFIG_KSU|CONFIG_MODULES|CONFIG_MODULE_SIG' .config || true
+          grep -E 'CONFIG_KSU|CONFIG_MODULES|CONFIG_MODULE_SIG|TRIM_UNUSED' .config || true
+
+          # 关键：确保内核不裁剪未使用的导出符号（否则 kernelsu.ko 依赖的
+          # selinux 内部符号不会出现在 Module.symvers 里）。
+          # 必须在 defconfig 之后、编译之前改，然后 olddefconfig 让依赖生效。
+          sed -i 's/^CONFIG_TRIM_UNUSED_KSYMS=y/# CONFIG_TRIM_UNUSED_KSYMS is not set/' .config
+          sed -i 's/^CONFIG_MODULE_SIG_FORCE=y/# CONFIG_MODULE_SIG_FORCE is not set/' .config
+          sed -i 's/^CONFIG_MODVERSIONS=y/# CONFIG_MODVERSIONS is not set/' .config
+          # 保留 KSYMS：KSU 需要 kallsyms_lookup
+          grep -q '^CONFIG_KALLSYMS=' .config || echo 'CONFIG_KALLSYMS=y' >> .config
+          grep -q '^CONFIG_KALLSYMS_ALL=' .config || echo 'CONFIG_KALLSYMS_ALL=y' >> .config
+          make -j"$(nproc)" WERROR=0 KCFLAGS="$KCFLAGS" olddefconfig
+          echo "=== .config 修正后 ==="
+          grep -E 'CONFIG_TRIM_UNUSED_KSYMS|CONFIG_MODULE_SIG|CONFIG_MODVERSIONS|CONFIG_KALLSYMS' .config || true
 
           if [ "${{ inputs.lkm }}" = "true" ]; then
             make -j"$(nproc)" WERROR=0 KCFLAGS="$KCFLAGS" modules
