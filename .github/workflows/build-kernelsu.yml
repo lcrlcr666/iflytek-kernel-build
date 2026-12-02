@@ -197,6 +197,19 @@ jobs:
             sed -i 's/-std=gnu89/-std=gnu11/g' Makefile
             grep -n 'std=gnu' Makefile || true
           fi
+
+          # Makefile 里硬编码的一组 -Werror=xxx 会把原厂代码的老写法直接判错。
+          # 注意 KCFLAGS 里的 -Wno-error 无法覆盖这些显式的 -Werror=xxx，
+          # 必须从 Makefile 源头上摘掉。
+          echo "=== 移除 Makefile 里硬编码的 -Werror= ==="
+          grep -n 'Werror=' Makefile | head -10 || true
+          sed -i 's/-Werror=\([a-z-]*\)/-Wno-\1/g' Makefile
+          # Kbuild 子系统里也可能有，一并降级
+          for f in scripts/Makefile.build scripts/Makefile.lib scripts/Makefile.extrawarn; do
+            [ -f "$f" ] && sed -i 's/-Werror=\([a-z-]*\)/-Wno-\1/g' "$f"
+          done
+          echo "--- 处理后的 -Werror 行 ---"
+          grep -rn 'Werror=' Makefile scripts/Makefile.build 2>/dev/null | head -5 || echo "(已清空)"
           export KCFLAGS
 
           echo "=== 确认 wrapper 已移除 ==="
