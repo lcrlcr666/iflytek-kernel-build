@@ -265,6 +265,14 @@ jobs:
           grep -E 'CONFIG_TRIM_UNUSED_KSYMS|CONFIG_MODULE_SIG|CONFIG_MODVERSIONS|CONFIG_KALLSYMS' .config || true
 
           if [ "${{ inputs.lkm }}" = "true" ]; then
+            # 先编完内核主体（含 security/selinux，会生成 flask.h 等头文件），
+            # 再单独编模块。KSU 依赖 selinux 内部头文件，若与内核主体并行编译，
+            # 会因为 flask.h 尚未生成而报 "flask.h: No such file or directory"。
+            echo "=== 编译内核主体（生成 selinux 头文件）==="
+            make -j"$(nproc)" WERROR=0 KCFLAGS="$KCFLAGS" Image.gz 2>&1 | tail -5 || true
+            echo "=== 确认 flask.h 已生成 ==="
+            find . -name 'flask.h' 2>/dev/null | head -3
+            echo "=== 编译模块 ==="
             make -j"$(nproc)" WERROR=0 KCFLAGS="$KCFLAGS" modules
             echo "=== 产物 ==="
             find . -name 'kernelsu.ko' | head -5
