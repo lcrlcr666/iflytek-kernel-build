@@ -162,23 +162,35 @@ jobs:
           export KBUILD_BUILD_USER=builder
           export KBUILD_BUILD_HOST=github-actions
 
-          # 老内核 + 现代 GCC 的兼容问题，两类拦截：
-          #   1) 内核树里的 "error, forbidden warning" 机制 —— 由某个脚本把指定警告
-          #      提升为错误（见 kernel/scripts 或 Makefile 里的 -Werror 相关逻辑）
-          #   2) GCC 新增的警告在旧代码上必然触发（-Warray-compare / -Wdangling-pointer 等）
-          # 因此既要关掉这些新警告，也要绕过 forbidden-warning 检查。
+          # 老内核 + 现代 GCC 有两层拦截，必须都处理：
+          #
+          # 1) scripts/gcc-wrapper.py —— Android 的编译包装器，它会检查编译器输出的
+          #    每一条警告，只有 allowed_warnings 白名单里的才放行，其余一律
+          #    "error, forbidden warning: xxx" 并让构建失败。
+          #    现代 GCC 在 5.10/4.14 代码上必然产生一堆新警告（-Warray-compare、
+          #    -Wdangling-pointer 等），所以这个 wrapper 必须整体禁用，
+          #    而不是逐条往白名单里加。
+          # 2) GCC 12+ 新增警告本身，也一并用 -Wno-* 关掉。
+          if [ -f scripts/gcc-wrapper.py ]; then
+            echo "=== 禁用 gcc-wrapper.py（forbidden-warning 拦截器）==="
+            mv scripts/gcc-wrapper.py scripts/gcc-wrapper.py.disabled
+          fi
+          # 有些树通过 CONFIG_ 或环境变量启用 wrapper，一并清掉
+          sed -i 's|scripts/gcc-wrapper\.py|true|g' Makefile 2>/dev/null || true
+          unset GCC_WRAPPER || true
+          unset KBUILD_CC_WRAPPER || true
+
           KCFLAGS="-Wno-error -Wno-array-compare -Wno-dangling-pointer \
           -Wno-array-bounds -Wno-stringop-overflow -Wno-stringop-overread \
           -Wno-maybe-uninitialized -Wno-attribute-alias -Wno-missing-attributes \
           -Wno-address-of-packed-member -Wno-zero-length-bounds \
-          -Wno-designated-init -Wno-discarded-qualifiers -Wno-incompatible-pointer-types"
+          -Wno-designated-init -Wno-discarded-qualifiers \
+          -Wno-incompatible-pointer-types -Wno-unused-but-set-variable \
+          -Wno-shift-negative-value -Wno-enum-conversion"
           export KCFLAGS
 
-          # 找到并禁用 forbidden-warning 提升逻辑（各分支实现不同，尽力而为）
-          echo "=== 查找 forbidden warning 机制 ==="
-          grep -rIl 'forbidden warning' --include='*.sh' --include='Makefile*' --include='*.py' . 2>/dev/null | head -5 || true
-          sed -i 's/error, forbidden warning/warning (downgraded)/g' scripts/*.sh 2>/dev/null || true
-          sed -i 's/error, forbidden warning/warning (downgraded)/g' Makefile scripts/Makefile* 2>/dev/null || true
+          echo "=== 确认 wrapper 已移除 ==="
+          ls scripts/gcc-wrapper.py* 2>/dev/null || echo "(wrapper 不存在)"
 
           export WERROR=0
           make -j"$(nproc)" WERROR=0 KCFLAGS="$KCFLAGS" "${{ inputs.defconfig }}"
