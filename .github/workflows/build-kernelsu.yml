@@ -293,6 +293,34 @@ jobs:
             ls -la arch/arm64/boot/Image.gz 2>/dev/null || ls -la arch/arm64/boot/Image
           fi
 
+      - name: Extract GhostLock target offsets
+        if: ${{ inputs.lkm == 'true' }}
+        run: |
+          set -e
+          cd kernel
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+
+          echo "=== 定位 vmlinux ==="
+          VMLINUX=$(find . -maxdepth 2 -name vmlinux -type f | head -1)
+          if [ -z "$VMLINUX" ]; then
+            echo "vmlinux 不存在，尝试生成（需要编译一次 Image）"
+            make -j"$(nproc)" WERROR=0 KCFLAGS="$KCFLAGS" Image.gz >/dev/null 2>&1 || true
+            VMLINUX=$(find . -maxdepth 2 -name vmlinux -type f | head -1)
+          fi
+          if [ -z "$VMLINUX" ]; then
+            echo "::error::无法获得 vmlinux，跳过 GhostLock 偏移提取"
+            exit 0
+          fi
+          ls -lh "$VMLINUX"
+
+          echo "=== 提取符号偏移 ==="
+          # arm64 Linux 5.10 的标准链接基址
+          bash ../tools/gen_ghostlock_target.sh rk3588s 0xffffffc010000000 \
+               ../out/ghostlock_target_rk3588s.h 2>&1 | tail -40 || true
+
+          echo "=== 产物 ==="
+          ls -la ../out/ || true
       - name: Collect artifacts
         run: |
           set -e
@@ -307,6 +335,12 @@ jobs:
             SUB=$(sed -n 's/^SUBLEVEL = //p;' kernel/Makefile | head -1)
             NAME="${{ inputs.defconfig }}_linux${KVER}.${PLAIN}.${SUB}_kernelsu.ko"
             cp "$KO" "out/$NAME"
+            # GhostLock 偏移头文件（由上一步生成，可能不存在）
+            if [ -f out/ghostlock_target_rk3588s.h ]; then
+              RENAME="ghostlock_target_${NAME%%_linux*}.h"
+              mv out/ghostlock_target_rk3588s.h "out/$RENAME" 2>/dev/null || true
+              echo "已附带 GhostLock target: $RENAME"
+            fi
             echo "=== 产物 ==="
             ls -la out/
             echo "=== vermagic 校验 ==="
