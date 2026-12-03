@@ -109,17 +109,49 @@ cp <本仓库>/ghostlock/targets/rk3588s/target.h src/targets/rk3588s/
 PROJECT=rk3588s ./makedist.sh
 ```
 
-## 5. 已知风险与未验证项（诚实标注）
+## 5. 已解决：5.10 上与上游不一致的符号
+
+从 `rockchip_su30pro_defconfig`（Linux 5.10.66）真实 vmlinux 的符号表提取时，
+发现 7 个上游源码里存在的符号在本树中**不存在或改名**。逐个查证结果：
+
+| 上游符号 | 5.10 讯飞树实际情况 | 采用的替代 |
+|---|---|---|
+| `random_misc_fops` | 是 `static`，符号表只有通用 `misc_fops` | 用 `misc_fops`（同为 .data 里的 `file_operations`） |
+| `ashmem_misc_fops` | 实际叫 **`ashmem_misc`** | 用 `ashmem_misc` |
+| `ashmem_compat_ioctl` | 本树未单独导出 | 退回 `ashmem_ioctl` |
+| `copy_splice_read` | 5.10 叫 **`generic_file_splice_read`** | 用后者 |
+| `selinux_enforcing` | 5.10 收进 `struct selinux_state`，非独立符号 | `selinux_state + 0x0`（enforcing 是首成员） |
+| `random_boot_id_data` | 本树无此符号，boot_id 数据挂在 `random_table` | 用 `random_table` |
+| `panic_scratch` | **5.10 没有**（较新内核才有），而 `rootchain.c` 无条件引用它 | 构建时注入 `ghostlock_scratch`（见下） |
+
+### `ghostlock_scratch` 注入
+
+`rootchain.c` 用 `PANIC_SCRATCH` 当伪造 futex 锁的存放区，需要
+`SLOT_COUNT(32) × SLOT_STRIDE(0x20) = 1KB` 稳定可写、且对齐的内核区域，
+写进去不能影响任何内核逻辑。
+
+现成的大数组都不安全（`init_thread_union` 是 PID 1 的栈、`root_task_group`
+破坏 cgroup 调度、`empty_zero_page` 会污染所有零页读取），
+所以工作流在**编译前**向 `kernel/panic.c` 追加：
+
+```c
+char ghostlock_scratch[0x400] __attribute__((aligned(256)));
+EXPORT_SYMBOL(ghostlock_scratch);
+```
+
+零运行期开销，语义明确，偏移由符号表精确给出。
+
+## 6. 已知风险与未验证项（诚实标注）
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| 符号偏移提取 | 🔄 由 CI 生成 | 需等构建产物 |
+| 符号偏移提取 | ✅ 已完成 | 从真实 vmlinux 符号表提取，31/31 字段齐全 |
 | 结构体偏移 | ⚠️ 用默认值 | 未经 vmlinux DWARF 校验；若真机跑飞需要 `pahole` 重提 |
 | 5.10 arm64 代码路径 | ❌ 未验证 | 官方没有 arm64+5.10 的组合分支，本适配是推导出来的 |
 | 真机验证 | ❌ 无设备 | 没有 RK3588S 真机，无法实测触发成功率 |
 | 触发稳定性 | ❓ 未知 | 该漏洞在不同内核配置下成功率差异很大，需实机调参（`IONSTACK_CORE` / `IONSTACK_DRAIN` 环境变量） |
 
-## 6. 与「讯飞一键提权」的关系
+## 7. 与「讯飞一键提权」的关系
 
 两条独立路径：
 
@@ -132,7 +164,7 @@ GhostLock 成功后，Magisk 的 `/debug_ramdisk` 挂载问题也会消失
 （因为有了 `CAP_SYS_ADMIN`），magiskd 才能真正起来 —— 这是补上
 「提权了却显示未安装」的**根本解法**。
 
-## 7. 参考
+## 8. 参考
 
 - [R0rt1z2/GhostLock](https://github.com/R0rt1z2/GhostLock) —— arm64/ARM32 各内核版本实现
 - [CyberMeowfia](https://github.com/NebuSec/CyberMeowfia) —— 原始 IonStack 漏洞利用
