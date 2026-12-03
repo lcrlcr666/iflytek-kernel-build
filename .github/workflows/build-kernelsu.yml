@@ -173,6 +173,38 @@ jobs:
           echo "=== 追加后 ==="
           grep -E 'CONFIG_KSU' "$DEF"
 
+      - name: Inject GhostLock scratch symbol
+        run: |
+          set -e
+          cd kernel
+          # GhostLock 需要一个「内核 .data/.bss 里稳定可写、>=1KB、对齐」的区域
+          # 来放伪造的 futex 锁对象（32 slot x 0x20）。上游代码里叫 panic_scratch，
+          # 但讯飞这棵 5.10 树没有该符号（它是较新内核才加的）。
+          #
+          # 直接选一个现成的大数组不安全（可能被内核用到），
+          # 所以这里注入一个专用符号，语义明确、零副作用。
+          TARGET_FILE="kernel/panic.c"
+          if [ ! -f "$TARGET_FILE" ]; then
+            echo "::warning::kernel/panic.c 不存在，跳过注入"
+            exit 0
+          fi
+
+          if grep -q 'ghostlock_scratch' "$TARGET_FILE"; then
+            echo "符号已存在"
+            exit 0
+          fi
+
+          # 1KB（32 x 0x20），256 字节对齐
+          cat >> "$TARGET_FILE" <<'PATCHEOF'
+
+          /* GhostLock 专用暂存区：供 CVE-2026-43499 的利用代码放置
+           * 伪造的 futex 锁对象。由构建脚本注入，不参与任何内核逻辑。 */
+          char ghostlock_scratch[0x400] __attribute__((aligned(256)));
+          EXPORT_SYMBOL(ghostlock_scratch);
+          PATCHEOF
+
+          echo "=== 注入结果 ==="
+          tail -8 "$TARGET_FILE"
       - name: Build kernel
         run: |
           set -e
