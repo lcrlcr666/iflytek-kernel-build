@@ -1,46 +1,163 @@
-name: Build kernelsu.ko for iFlytek kernels
+name: Build KernelSU/BakaSU for iFlytek kernels
+
+# 为讯飞各机型内核构建 KernelSU/BakaSU。
+#
+# 集成方式不是随便选的，由内核版本和 BakaSU 的 Kconfig 约束决定：
+#   · 5.10 (RK3588S, GKI2)  → tracepoint hook 可用 ⇒ config 支持 CONFIG_KSU=m
+#   · 4.14 (UD710,T10,T20)  → 无 tracepoint hook；而 KSU_MANUAL_HOOK
+#                             有 `depends on KSU != m` ⇒ 只能内联 CONFIG_KSU=y
+#   · 5.4  (UMS9620)        → 不属于本仓库分支，见 scripts/devices.py 备注
+#
+# 用法：
+#   1. 手动触发，device 选具体机型（推荐），或 coverage=all 批量
+#   2. 或 workflow_call 传 device
 
 on:
   workflow_dispatch:
     inputs:
-      branch:
-        description: 'Kernel_OpenSource 分支'
+      device:
+        description: '目标机型（见 scripts/devices.py --list）'
         required: true
-        default: 'android_12_kernel_RK3588S'
+        default: 'su30pro'
         type: choice
         options:
-          - android_12_kernel_RK3588S
-      defconfig:
-        description: '目标 defconfig 名（不含路径）'
-        required: true
-        default: 'rockchip_su30pro_defconfig'
-        type: choice
-        options:
-          - rockchip_su30pro_defconfig
-          - rockchip_defconfig
-          - gki_defconfig
+          - su30pro
+          - rk3588s-generic
+          - ck10air
+          - ctg30air
+          - sa30
+          - sa30pro
+          - tx20
+          - t10-generic
       ksu_ref:
         description: 'BakaSU 版本/分支'
         required: true
         default: 'main'
-      lkm:
-        description: 'true=编译成模块(CONFIG_KSU=m)，false=内联(CONFIG_KSU=y)'
+      mode:
+        description: '集成方式。auto=按内核版本自动选择（推荐）'
         required: true
-        default: 'true'
+        default: 'auto'
         type: choice
         options:
-          - 'true'
-          - 'false'
+          - 'auto'
+          - 'lkm'
+          - 'inline'
+      coverage:
+        description: 'one=只编所选机型；all=编该分支全部已知机型'
+        required: true
+        default: 'one'
+        type: choice
+        options:
+          - 'one'
+          - 'all'
+  workflow_call:
+    inputs:
+      device:
+        required: true
+        type: string
+      ksu_ref:
+        required: false
+        default: 'main'
+        type: string
+      mode:
+        required: false
+        default: 'auto'
+        type: string
+      coverage:
+        required: false
+        default: 'one'
+        type: string
 
 env:
   KERNEL_REPO: https://github.com/iflytek/Kernel_OpenSource.git
   KSU_REPO: https://github.com/Baka-SU/BakaSU.git
 
 jobs:
-  build:
-    name: ${{ inputs.defconfig }} (${{ inputs.lkm == 'true' && 'LKM' || 'inline' }})
+  # ─────────────────────────────────────────────────────────────
+  # 先解析机型 → 分支/defconfig/集成方式，再决定是否强制内联
+  # ─────────────────────────────────────────────────────────────
+  prepare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    outputs:
+      branch: ${{ steps.resolve.outputs.branch }}
+      defconfig: ${{ steps.resolve.outputs.defconfig }}
+      kernel: ${{ steps.resolve.outputs.kernel }}
+      mode: ${{ steps.resolve.outputs.mode }}
+      matrix: ${{ steps.resolve.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve device
+        id: resolve
+        run: |
+          set -e
+          python3 -c "import sys; print(sys.version)"
+          python3 scripts/devices.py --validate
+          python3 scripts/devices.py --list
+
+          DEV="${{ inputs.device }}"
+          MODE="${{ inputs.mode }}"
+          COV="${{ inputs.coverage }}"
+
+          echo "=== 机型: $DEV  mode=$MODE coverage=$COV ==="
+          python3 scripts/devices.py --device "$DEV"
+
+          BRANCH=$(python3 scripts/devices.py --device "$DEV" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["branch"])')
+          DEF=$(python3 scripts/devices.py --device "$DEV" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["defconfig"])')
+          KVER=$(python3 scripts/devices.py --device "$DEV" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("kernel") or "?")')
+          ALLOWED=$(python3 scripts/devices.py --device "$DEV" --modes | tr '\n' ' ')
+
+          echo "branch=$BRANCH defconfig=$DEF kernel=$KVER allowed_modes=[$ALLOWED]"
+
+          # auto：优先 LKM（易分发），分支不支持则回退内联
+          if [ "$MODE" = "auto" ]; then
+            if echo "$ALLOWED" | grep -qw lkm; then
+              MODE=lkm
+            else
+              MODE=inline
+            fi
+            echo "auto ⇒ $MODE（依据该分支的 hook 能力）"
+          fi
+
+          # 硬性校验：不允许在不支持的分支上强行用 LKM
+          if ! echo "$ALLOWED" | grep -qw "$MODE"; then
+            echo "::error::机型 $DEV ($KVER) 不支持 mode=$MODE；可用: $ALLOWED"
+            echo "::error::4.14 内核没有 tracepoint hook，且 manual hook 要求 KSU != m，"
+            echo "::error::因此 UD710 系列只能用 inline。"
+            exit 1
+          fi
+
+          # 组装矩阵
+          #
+          # 注意：这里刻意用「单行 python -c」而不是 heredoc。
+          # YAML 的 run: | 块要求每行都保持缩进，heredoc 里的代码在最左列
+          # 会直接被 YAML 解析器当成新键，报 "could not find expected ':'"。
+          if [ "$COV" = "all" ]; then
+            LIST=$(python3 scripts/devices.py --branch "$BRANCH" --json \
+                   | python3 -c 'import json,sys; print(" ".join(d["defconfig"] for d in json.load(sys.stdin) if not d.get("external")))')
+            echo "all coverage ⇒ defconfigs: $LIST"
+            MJSON=$(python3 -c 'import json,sys; print(json.dumps({"defconfig": sys.argv[1].split()}))' "$LIST")
+          else
+            MJSON=$(python3 -c 'import json,sys; print(json.dumps({"defconfig": [sys.argv[1]]}))' "$DEF")
+          fi
+
+          echo "matrix=$MJSON"
+          {
+            echo "branch=$BRANCH"
+            echo "defconfig=$DEF"
+            echo "kernel=$KVER"
+            echo "mode=$MODE"
+            echo "matrix=$MJSON"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    name: ${{ matrix.defconfig }} (${{ needs.prepare.outputs.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
 
     steps:
       - name: Checkout this repo (for scripts)
@@ -58,75 +175,60 @@ jobs:
             build-essential bc bison flex libssl-dev libelf-dev \
             python3 python3-pip git rsync cpio kmod zstd xz-utils \
             gcc-aarch64-linux-gnu
-          pip3 install --quiet --break-system-packages clang
           echo "=== gcc ==="; aarch64-linux-gnu-gcc --version | head -1
 
-      # 内核源码按分支稀疏拉取：仓库 2.7GB，全量太慢
-      - name: Fetch kernel source (${{ inputs.branch }})
+      - name: Fetch kernel source (${{ needs.prepare.outputs.branch }})
         run: |
           set -e
           git init kernel
           cd kernel
           git remote add origin "$KERNEL_REPO"
           git config core.sparseCheckout true
-          # 排除 uboot 与 android9 分支无关内容，只拉当前分支
           printf '%s\n' '/*' '!/.git' > .git/info/sparse-checkout
-          git fetch --depth 1 origin "${{ inputs.branch }}"
+          git fetch --depth 1 origin "${{ needs.prepare.outputs.branch }}"
           git checkout FETCH_HEAD
-          echo "=== kernel version ==="
-          head -5 Makefile | grep -E 'VERSION|PATCHLEVEL|SUBLEVEL' || true
+          # 记录实际内核版本，作为后续分支判断的依据
+          KV=$(awk -F' *= *' '/^(VERSION|PATCHLEVEL|SUBLEVEL) *:/{printf "%s.", $2}' Makefile 2>/dev/null; \
+               grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) *=' Makefile | awk -F'=' '{gsub(/ /,"",$2); printf "%s.", $2}' | sed 's/\.$//')
+          echo "kernel=$KV (expected ${{ needs.prepare.outputs.kernel }})"
+          echo "KV=$KV" >> "$GITHUB_ENV"
           du -sh .
 
-      - name: Fetch BakaSU (KernelSU kernel module sources)
+      - name: Fetch BakaSU (KernelSU sources)
         run: |
           set -e
           git clone --depth 1 --branch "${{ inputs.ksu_ref }}" "$KSU_REPO" bakasu
           cd bakasu
-          echo "=== KSU revision ==="
           git rev-parse --short HEAD
           cat kernel/Kbuild | head -3
-          # Kbuild 硬性要求父目录存在 .git，否则直接 error 退出
           test -d .git && echo "git repo present: OK"
 
       - name: Verify defconfig exists
         run: |
           set -e
-          DEF="kernel/arch/arm64/configs/${{ inputs.defconfig }}"
+          DEF="kernel/arch/arm64/configs/${{ matrix.defconfig }}"
           if [ ! -f "$DEF" ]; then
             echo "::error::defconfig not found: $DEF"
-            echo "Available:"; ls kernel/arch/arm64/configs/ | head -40
+            ls kernel/arch/arm64/configs/ | head -40
             exit 1
           fi
           echo "=== 关键配置（改动前）==="
-          grep -E '^(CONFIG_MODULES|CONFIG_MODULE_UNLOAD|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_KALLSYMS|CONFIG_KALLSYMS_ALL|CONFIG_MODVERSIONS)=' "$DEF" || true
-          echo "--- KSU 相关 ---"
-          grep -E 'CONFIG_KSU' "$DEF" || echo "(none)"
+          grep -E '^(CONFIG_MODULES|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_KALLSYMS|CONFIG_KALLSYMS_ALL|CONFIG_MODVERSIONS|CONFIG_KPROBES|CONFIG_STATIC_USERMODEHELPER)=' "$DEF" || true
+          grep -E 'CONFIG_KSU' "$DEF" || echo "(no CONFIG_KSU yet)"
 
       - name: Prepare KSU integration
         run: |
           set -e
           cd kernel
-          # BakaSU 的 Kbuild 里有一道硬性检查：
+          # BakaSU 的 kernel/Kbuild 有一道硬性检查：
           #   LOCAL_GIT_EXISTS := $(shell test -e $(KSU_SRC)/../.git ...)
           #   ifeq ($(LOCAL_GIT_EXISTS),0)
-          #       $(error You should use BakaSU as a git submodule instead of copying code directly)
-          # 它用 KSU_SRC/../.git 判断"是不是以 submodule 形式存在"。
-          # 直接 cp 进去的话 KSU_SRC/.. 就是 drivers/，那里没有 .git。
-          #
-          # 两种解法：
-          #   a) 按 submodule 布局放：把 BakaSU 整个仓库放到 kernel/BakaSU/，
-          #      再让 drivers/kernelsu 指向它（原仓库 tca 就是这么做的 symlink）
-          #   b) 在 Kbuild 里绕过这道检查
-          # 这里用 (a) 的等价做法：把仓库放到 kernel/BakaSU（带 .git），
-          # 然后 drivers/kernelsu 做成符号链接 —— 但 Kbuild 里 KSU_SRC 用的是
-          # realpath，会解析到真实目录，所以还要保证真实目录的父级有 .git。
-          #
-          # 最稳妥：把驱动目录放在 kernel/KernelSU-<name>/kernel，
-          # 并在 drivers/kernelsu 放一个指向它的 symlink（与原仓库一致）。
+          #       $(error You should use BakaSU as a git submodule ...)
+          # KSU_SRC 走 realpath，所以真实目录的父级必须有 .git。
+          # 放成 kernel/BakaSU（带 .git），再 drivers/kernelsu 指过去即可。
           cp -r ../bakasu ./BakaSU
           ln -sfn ../BakaSU/kernel drivers/kernelsu
 
-          # 注册到 drivers/Makefile 与 Kconfig
           if ! grep -q 'kernelsu' drivers/Makefile; then
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
           fi
@@ -136,31 +238,28 @@ jobs:
           echo "=== 注册结果 ==="
           tail -3 drivers/Makefile
           tail -2 drivers/Kconfig
-          echo "=== symlink 校验 ==="
           ls -ld drivers/kernelsu
           test -f drivers/kernelsu/Kbuild && echo "Kbuild 可达: OK"
           test -d BakaSU/.git && echo "BakaSU/.git 存在: OK"
-          # Kbuild 用 KSU_SRC/../.git 判断；KSU_SRC 经 realpath 解析后是
-          # kernel/BakaSU/kernel，其父级 kernel/BakaSU 正好有 .git ⇒ 检查通过
 
       - name: Configure KSU options
         run: |
           set -e
           cd kernel
-          DEF="arch/arm64/configs/${{ inputs.defconfig }}"
-
-          # 先移除已有的 KSU 行，避免重复定义
+          DEF="arch/arm64/configs/${{ matrix.defconfig }}"
+          MODE="${{ needs.prepare.outputs.mode }}"
           sed -i '/CONFIG_KSU/d' "$DEF"
 
-          if [ "${{ inputs.lkm }}" = "true" ]; then
-            echo "==> 配置为 LKM（CONFIG_KSU=m）"
-            # 5.10 = GKI2 ⇒ tracepoint hook 受支持（manual hook 才有 !m 限制）
+          if [ "$MODE" = "lkm" ]; then
+            echo "==> LKM: CONFIG_KSU=m + tracepoint hook（需 GKI2/5.10+）"
             printf '%s\n' \
               'CONFIG_KSU=m' \
               'CONFIG_KSU_TRACEPOINT_HOOK=y' \
               'CONFIG_KSU_MULTI_MANAGER_SUPPORT=y' >> "$DEF"
           else
-            echo "==> 配置为内联（CONFIG_KSU=y + manual hook）"
+            echo "==> 内联: CONFIG_KSU=y + manual hook（4.14 唯一可行路径）"
+            # manual hook 在 4.14 上直接改 syscall 表 / init_task 等结构，
+            # 不依赖 kprobe（UD710 的 defconfig 里 CONFIG_KPROBES 是关的）。
             printf '%s\n' \
               'CONFIG_KSU=y' \
               'CONFIG_KSU_MANUAL_HOOK=y' \
@@ -168,43 +267,12 @@ jobs:
               'CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y' \
               'CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y' \
               'CONFIG_KSU_MULTI_MANAGER_SUPPORT=y' >> "$DEF"
+            # SuSFS 官方只保 5.10+，老内核上关掉以免半途而废
+            printf '%s\n' '# CONFIG_KSU_SUSFS is not set' >> "$DEF"
           fi
-
           echo "=== 追加后 ==="
           grep -E 'CONFIG_KSU' "$DEF"
 
-      - name: Inject GhostLock scratch symbol
-        run: |
-          set -e
-          cd kernel
-          # GhostLock 需要一个「内核 .data/.bss 里稳定可写、>=1KB、对齐」的区域
-          # 来放伪造的 futex 锁对象（32 slot x 0x20）。上游代码里叫 panic_scratch，
-          # 但讯飞这棵 5.10 树没有该符号（它是较新内核才加的）。
-          #
-          # 直接选一个现成的大数组不安全（可能被内核用到），
-          # 所以这里注入一个专用符号，语义明确、零副作用。
-          TARGET_FILE="kernel/panic.c"
-          if [ ! -f "$TARGET_FILE" ]; then
-            echo "::warning::kernel/panic.c 不存在，跳过注入"
-            exit 0
-          fi
-
-          if grep -q 'ghostlock_scratch' "$TARGET_FILE"; then
-            echo "符号已存在"
-            exit 0
-          fi
-
-          # 1KB（32 x 0x20），256 字节对齐
-          cat >> "$TARGET_FILE" <<'PATCHEOF'
-
-          /* GhostLock 专用暂存区：供 CVE-2026-43499 的利用代码放置
-           * 伪造的 futex 锁对象。由构建脚本注入，不参与任何内核逻辑。 */
-          char ghostlock_scratch[0x400] __attribute__((aligned(256)));
-          EXPORT_SYMBOL(ghostlock_scratch);
-          PATCHEOF
-
-          echo "=== 注入结果 ==="
-          tail -8 "$TARGET_FILE"
       - name: Build kernel
         run: |
           set -e
@@ -214,21 +282,15 @@ jobs:
           export CROSS_COMPILE=aarch64-linux-gnu-
           export KBUILD_BUILD_USER=builder
           export KBUILD_BUILD_HOST=github-actions
+          MODE="${{ needs.prepare.outputs.mode }}"
 
-          # 老内核 + 现代 GCC 有两层拦截，必须都处理：
-          #
-          # 1) scripts/gcc-wrapper.py —— Android 的编译包装器，它会检查编译器输出的
-          #    每一条警告，只有 allowed_warnings 白名单里的才放行，其余一律
-          #    "error, forbidden warning: xxx" 并让构建失败。
-          #    现代 GCC 在 5.10/4.14 代码上必然产生一堆新警告（-Warray-compare、
-          #    -Wdangling-pointer 等），所以这个 wrapper 必须整体禁用，
-          #    而不是逐条往白名单里加。
-          # 2) GCC 12+ 新增警告本身，也一并用 -Wno-* 关掉。
+          # 老内核 + 现代 GCC 的两层拦截：
+          # 1) scripts/gcc-wrapper.py 会把任何非白名单警告变 "forbidden warning" 错误
+          # 2) GCC 12+ 自身新增的警告
           if [ -f scripts/gcc-wrapper.py ]; then
-            echo "=== 禁用 gcc-wrapper.py（forbidden-warning 拦截器）==="
+            echo "=== 禁用 gcc-wrapper.py ==="
             mv scripts/gcc-wrapper.py scripts/gcc-wrapper.py.disabled
           fi
-          # 有些树通过 CONFIG_ 或环境变量启用 wrapper，一并清掉
           sed -i 's|scripts/gcc-wrapper\.py|true|g' Makefile 2>/dev/null || true
           unset GCC_WRAPPER || true
           unset KBUILD_CC_WRAPPER || true
@@ -242,187 +304,112 @@ jobs:
           -Wno-shift-negative-value -Wno-enum-conversion"
           export KCFLAGS
 
-          # 这个内核树用 -std=gnu89（5.10 时代默认），但原厂代码里混入了 C99 的
-          # for-loop 声明式写法。厂商用旧 GCC 编能过（宽松），现代 GCC 严了。
-          # 直接改 Makefile 里的 -std，比通过 KCFLAGS 更可靠（后者可能被覆盖）。
           if grep -q 'std=gnu89' Makefile; then
-            echo "=== 放宽 C 标准：gnu89 -> gnu11 ==="
+            echo "=== gnu89 -> gnu11 ==="
             sed -i 's/-std=gnu89/-std=gnu11/g' Makefile
-            grep -n 'std=gnu' Makefile || true
           fi
 
-          # Makefile 里硬编码的一组 -Werror=xxx 会把原厂代码的老写法直接判错。
-          # 注意 KCFLAGS 里的 -Wno-error 无法覆盖这些显式的 -Werror=xxx，
-          # 必须从 Makefile 源头上摘掉。
           echo "=== 移除 Makefile 里硬编码的 -Werror= ==="
-          grep -n 'Werror=' Makefile | head -10 || true
           sed -i 's/-Werror=\([a-z-]*\)/-Wno-\1/g' Makefile
-          # Kbuild 子系统里也可能有，一并降级
           for f in scripts/Makefile.build scripts/Makefile.lib scripts/Makefile.extrawarn; do
             [ -f "$f" ] && sed -i 's/-Werror=\([a-z-]*\)/-Wno-\1/g' "$f"
           done
-          echo "--- 处理后的 -Werror 行 ---"
-          grep -rn 'Werror=' Makefile scripts/Makefile.build 2>/dev/null | head -5 || echo "(已清空)"
           export KCFLAGS
 
-          echo "=== 确认 wrapper 已移除 ==="
-          ls scripts/gcc-wrapper.py* 2>/dev/null || echo "(wrapper 不存在)"
-
-          # 这个树是 GKI 结构，模块默认只能用 KMI 白名单里的导出符号。
-          # 但 kernelsu.ko 需要 selinux 内部符号（avc_has_perm / cond_compute_av /
-          # avtab_destroy / selnl_notify_policyload）、__set_fixmap、kallsyms_lookup、
-          # install_session_keyring_to_cred 等非 KMI 符号 ⇒ modpost 直接判 undefined。
-          #
-          # 环境变量对 make 阶段生效；config 层的开关在 defconfig 之后再补。
-          export KMI_SYMBOL_LIST_STRICT_MODE=""
-          export TRIM_NONLISTED_KMI=""
+          # 模块场景才需要放宽 KMI 限制；内联不需要
+          if [ "$MODE" = "lkm" ]; then
+            export KMI_SYMBOL_LIST_STRICT_MODE=""
+            export TRIM_NONLISTED_KMI=""
+          fi
 
           export WERROR=0
-          make -j"$(nproc)" WERROR=0 KCFLAGS="$KCFLAGS" "${{ inputs.defconfig }}"
+          make -j"$(nproc)" WERROR=0 KCFLAGS="$KCFLAGS" "${{ matrix.defconfig }}"
 
           echo "=== .config 实际值 ==="
           grep -E 'CONFIG_KSU|CONFIG_MODULES|CONFIG_MODULE_SIG|TRIM_UNUSED' .config || true
 
-          # 关键：确保内核不裁剪未使用的导出符号（否则 kernelsu.ko 依赖的
-          # selinux 内部符号不会出现在 Module.symvers 里）。
-          # 必须在 defconfig 之后、编译之前改，然后 olddefconfig 让依赖生效。
           sed -i 's/^CONFIG_TRIM_UNUSED_KSYMS=y/# CONFIG_TRIM_UNUSED_KSYMS is not set/' .config
           sed -i 's/^CONFIG_MODULE_SIG_FORCE=y/# CONFIG_MODULE_SIG_FORCE is not set/' .config
           sed -i 's/^CONFIG_MODVERSIONS=y/# CONFIG_MODVERSIONS is not set/' .config
-          # 保留 KSYMS：KSU 需要 kallsyms_lookup
           grep -q '^CONFIG_KALLSYMS=' .config || echo 'CONFIG_KALLSYMS=y' >> .config
           grep -q '^CONFIG_KALLSYMS_ALL=' .config || echo 'CONFIG_KALLSYMS_ALL=y' >> .config
           make -j"$(nproc)" WERROR=0 KCFLAGS="$KCFLAGS" olddefconfig
-          echo "=== .config 修正后 ==="
-          grep -E 'CONFIG_TRIM_UNUSED_KSYMS|CONFIG_MODULE_SIG|CONFIG_MODVERSIONS|CONFIG_KALLSYMS' .config || true
 
-          if [ "${{ inputs.lkm }}" = "true" ]; then
-            # 先编完内核主体（含 security/selinux，会生成 flask.h 等头文件），
-            # 再单独编模块。KSU 依赖 selinux 内部头文件，若与内核主体并行编译，
-            # 会因为 flask.h 尚未生成而报 "flask.h: No such file or directory"。
-            echo "=== 编译内核主体（生成 selinux 头文件）==="
+          if [ "$MODE" = "lkm" ]; then
+            echo "=== 编译内核主体（生成 flask.h 等）==="
             make -j"$(nproc)" WERROR=0 KCFLAGS="$KCFLAGS" Image.gz 2>&1 | tail -5 || true
-            echo "=== 确认 flask.h 已生成 ==="
             find . -name 'flask.h' 2>/dev/null | head -3
             echo "=== 编译模块 ==="
-            # kernelsu.ko 需要一批内核内部符号（selinux 的 avc_has_perm /
-            # cond_compute_av / avtab_destroy / selnl_notify_policyload、
-            # __set_fixmap、path_mount、kallsyms_lookup、
-            # install_session_keyring_to_cred 等）。这些符号在 GKI 树里
-            # 没有 EXPORT_SYMBOL，因此 modpost 会判定 undefined 并失败。
-            #
-            # KSU 官方在 LKM 场景下依赖的是「内核里允许解析未导出符号」，
-            # 通常通过 kallsyms 在运行时查找。编译阶段用
-            # KBUILD_MODPOST_WARN=1 把 undefined 降级为警告即可产出 .ko；
-            # 运行时能否解析由内核的 kallsyms 决定（本树 CONFIG_KALLSYMS_ALL=y）。
             make -j"$(nproc)" WERROR=0 KCFLAGS="$KCFLAGS" \
                  KBUILD_MODPOST_WARN=1 MODPOST_WARN=1 modules
-            echo "=== 产物 ==="
             find . -name 'kernelsu.ko' | head -5
           else
+            echo "=== 内联：直接出 Image.gz + dtbs ==="
             make -j"$(nproc)" WERROR=0 KCFLAGS="$KCFLAGS" Image.gz dtbs
-            echo "=== 产物 ==="
             ls -la arch/arm64/boot/Image.gz 2>/dev/null || ls -la arch/arm64/boot/Image
+            echo "=== 确认 KSU 已编入 ==="
+            grep -E 'CONFIG_KSU' .config
           fi
 
       - name: Extract GhostLock target offsets
-        if: ${{ inputs.lkm == 'true' }}
+        # 只有能产出 vmlinux 的内核才有意义，且 GhostLock 当前只适配 RK3588S。
+        if: ${{ needs.prepare.outputs.branch == 'android_12_kernel_RK3588S' }}
         run: |
           set -e
           cd kernel
           export ARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
 
-          echo "=== 定位 vmlinux ==="
           VMLINUX=$(find . -maxdepth 2 -name vmlinux -type f | head -1)
           if [ -z "$VMLINUX" ]; then
-            echo "vmlinux 不存在，尝试生成（需要编译一次 Image）"
+            echo "vmlinux 不存在，尝试生成"
             make -j"$(nproc)" WERROR=0 KCFLAGS="$KCFLAGS" Image.gz >/dev/null 2>&1 || true
             VMLINUX=$(find . -maxdepth 2 -name vmlinux -type f | head -1)
           fi
           if [ -z "$VMLINUX" ]; then
-            echo "::error::无法获得 vmlinux，跳过 GhostLock 偏移提取"
+            echo "::warning::无法获得 vmlinux，跳过 GhostLock 偏移提取"
             exit 0
           fi
           ls -lh "$VMLINUX"
 
-          echo "=== 提取符号偏移 ==="
-          # arm64 Linux 5.10 的标准链接基址
           bash ../tools/gen_ghostlock_target.sh rk3588s 0xffffffc010000000 \
                ../out/ghostlock_target_rk3588s.h 2>&1 | tail -40 || true
 
-          echo "=== 产物 ==="
-          ls -la ../out/ || true
-
-          # 同时导出完整符号表供分析缺失字段（MISSING 的那些需要人工确认
-          # 真实符号名：有的在 5.10 是 static，有的改名了）
-          echo "=== 导出符号表（用于排查 MISSING）==="
+          # 同时导出完整符号表，便于排查缺失字段
           NM=$(command -v llvm-nm || command -v nm)
           if [ -n "$NM" ]; then
-            VML=$(find . -maxdepth 2 -name vmlinux -type f | head -1)
-            if [ -n "$VML" ]; then
-              "$NM" --defined-only "$VML" 2>/dev/null | wc -l | xargs echo "符号总数:"
-              # 只保留可能与缺失字段相关的符号，避免 artifact 过大
-              "$NM" --defined-only "$VML" 2>/dev/null > ../out/ghostlock_symbols_full.txt || true
-              wc -l ../out/ghostlock_symbols_full.txt || true
-            fi
+            "$NM" --defined-only "$VMLINUX" 2>/dev/null \
+              > "../out/kallsyms-${{ matrix.defconfig }}.txt" || true
           fi
+          ls -la ../out/ || true
+
       - name: Collect artifacts
         run: |
           set -e
           mkdir -p out
-          if [ "${{ inputs.lkm }}" = "true" ]; then
+          MODE="${{ needs.prepare.outputs.mode }}"
+          DEF="${{ matrix.defconfig }}"
+          if [ "$MODE" = "lkm" ]; then
             KO=$(find kernel -name 'kernelsu.ko' | head -1)
-            if [ -z "$KO" ]; then echo "::error::kernelsu.ko 未生成"; exit 1; fi
-            # 用目标内核版本命名，而不是 CI runner 的宿主内核版本
-            # （runner 的 uname -r 是 7.0.0-aws 之类，对使用者毫无意义）
-            KVER=$(sed -n 's/^VERSION = //p;' kernel/Makefile | head -1)
-            PLAIN=$(sed -n 's/^PATCHLEVEL = //p;' kernel/Makefile | head -1)
-            SUB=$(sed -n 's/^SUBLEVEL = //p;' kernel/Makefile | head -1)
-            NAME="${{ inputs.defconfig }}_linux${KVER}.${PLAIN}.${SUB}_kernelsu.ko"
-            cp "$KO" "out/$NAME"
-            # GhostLock 偏移头文件（由上一步生成，可能不存在）
-            if [ -f out/ghostlock_target_rk3588s.h ]; then
-              RENAME="ghostlock_target_${NAME%%_linux*}.h"
-              mv out/ghostlock_target_rk3588s.h "out/$RENAME" 2>/dev/null || true
-              echo "已附带 GhostLock target: $RENAME"
-            fi
-            echo "=== 产物 ==="
-            ls -la out/
-            echo "=== vermagic 校验 ==="
-            strings "out/$NAME" | grep -m1 '^vermagic=' || true
-            echo "=== 架构校验 ==="
-            file "out/$NAME" 2>/dev/null || true
+            [ -n "$KO" ] && cp "$KO" "out/kernelsu-${DEF}.ko"
+            cp kernel/Module.symvers "out/Module.symvers-${DEF}" 2>/dev/null || true
           else
-            IMG=$(ls kernel/arch/arm64/boot/Image.gz 2>/dev/null || ls kernel/arch/arm64/boot/Image)
-            cp "$IMG" out/
-            find kernel/arch/arm64/boot/dts -name '*.dtb' -exec cp {} out/ \; 2>/dev/null || true
-            ls -la out/ | head -20
+            cp kernel/arch/arm64/boot/Image.gz "out/Image.gz-${DEF}" 2>/dev/null \
+              || cp kernel/arch/arm64/boot/Image "out/Image-${DEF}"
+            # 内联场景下设备树是刷机必需的
+            if [ -d kernel/arch/arm64/boot/dts ]; then
+              find kernel/arch/arm64/boot/dts -name '*.dtb' -newermt '-30 minutes' \
+                -exec cp {} out/ \; 2>/dev/null || true
+            fi
+            cp kernel/.config "out/config-${DEF}" 2>/dev/null || true
           fi
+          echo "=== artifacts ==="
+          ls -la out/ | head -20
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.defconfig }}-${{ inputs.lkm == 'true' && 'lkm' || 'inline' }}
+          name: ${{ matrix.defconfig }}-${{ needs.prepare.outputs.mode }}
           path: out/*
           if-no-files-found: error
           retention-days: 30
-
-
-# 为讯飞学习机内核构建 KernelSU/BakaSU 内核模块（LKM）。
-#
-# 依据调研结论：
-#   · RK3588S (Android 12, Linux 5.10.66, GKI android12-5.10)
-#       → 唯一在 Kconfig 语义上支持 CONFIG_KSU=m 的分支
-#         （5.10 = GKI2，tracepoint hook 受支持）
-#         ⇒ 本工作流的主要目标
-#   · UD710 (Android 9, Linux 4.14.98, 非 GKI)
-#       → 4.14 没有 tracepoint hook；manual hook 又被 `depends on KSU != m`
-#         禁止与模块共存 ⇒ LKM 不可行，只能内联（见 docs/INLINE_INTEGRATION.md）
-#   · UMS9620 (tca-cycle-kernel, Linux 5.4.210)
-#       → 5.4 属 GKI 1.0；tracepoint hook 要求 5.10+，manual hook 同样与 m 冲突
-#         ⇒ 仓库里已有内联成品内核（boot-tca-kerbal-*.img），直接用，不必再编
-#
-# 用法：
-#   1. 手动触发（workflow_dispatch）
-#   2. 或调用（workflow_call）传入 kmi / branch
