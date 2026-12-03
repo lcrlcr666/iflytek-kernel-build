@@ -79,7 +79,10 @@ SYMBOLS = {
     "SLIDE_LOGGERS_0_1_OFF":         ["loggers"],
     "SLIDE_NFULNL_LOGGER_OFF":       ["nfulnl_logger"],
 
-    "PANIC_SCRATCH_OFF":           ["panic_scratch", "panic_buf"],
+    # GhostLock 需要一个「内核里稳定可写、>=1KB、对齐」的区域放伪造 futex 锁。
+    # 上游叫 panic_scratch，但讯飞 5.10 树没有这个符号，
+    # 所以构建时注入 ghostlock_scratch（见 workflow 的 Inject 步骤）。
+    "PANIC_SCRATCH_OFF":           ["panic_scratch", "ghostlock_scratch", "panic_buf"],
 }
 
 
