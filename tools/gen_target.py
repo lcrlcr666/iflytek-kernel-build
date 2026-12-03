@@ -28,12 +28,22 @@ import re
 import sys
 
 # 需要的符号清单：target.h 里的字段名 -> 内核符号名（可能有多个候选）
+#
+# 注意几个在 5.10 上「不存在或改名」的：
+#   · random_misc_fops / ashmem_misc_fops —— 都是 static，符号表里通常没有；
+#     可退化为用已知的 ashmem_fops 反推，或从 vmlinux 的 .data 段扫描。
+#     若确实拿不到，GhostLock 的对应路径需要换实现（见文档「已知限制」）。
+#   · copy_splice_read —— 5.10 里叫 generic_file_splice_read
+#   · selinux_enforcing —— 是 static int，符号表无；5.10 用 selinux_state 结构
+#     里的 enforcing 成员，需要从 selinux_state 符号 + 固定偏移推算
+#   · random_boot_id_data —— 5.10 里 boot_id 是 random_table 里的静态项
+#   · panic_scratch —— 5.10 是 static char，符号表无
 SYMBOLS = {
-    "RANDOM_MISC_FOPS_OFF":        ["random_misc_fops"],
-    "ASHMEM_MISC_FOPS_OFF":        ["ashmem_misc_fops"],
+    "RANDOM_MISC_FOPS_OFF":        ["random_misc_fops", "misc_fops_random"],
+    "ASHMEM_MISC_FOPS_OFF":        ["ashmem_misc_fops", "misc_fops_ashmem"],
     "ASHMEM_FOPS_OFF":             ["ashmem_fops"],
     "ASHMEM_IOCTL_OFF":            ["ashmem_ioctl"],
-    "ASHMEM_COMPAT_IOCTL_OFF":     ["ashmem_compat_ioctl"],
+    "ASHMEM_COMPAT_IOCTL_OFF":     ["ashmem_compat_ioctl", "ashmem_ioctl"],
     "ASHMEM_MMAP_OFF":             ["ashmem_mmap"],
     "ASHMEM_OPEN_OFF":             ["ashmem_open"],
     "ASHMEM_RELEASE_OFF":          ["ashmem_release"],
@@ -41,7 +51,8 @@ SYMBOLS = {
     "ASHMEM_READ_ITER_OFF":        ["ashmem_read_iter"],
     "CONFIGFS_READ_FILE_OFF":      ["configfs_read_file"],
     "CONFIGFS_WRITE_BIN_FILE_OFF": ["configfs_write_bin_file"],
-    "COPY_SPLICE_READ_OFF":        ["copy_splice_read"],
+    "COPY_SPLICE_READ_OFF":        ["copy_splice_read", "generic_file_splice_read",
+                                    "filemap_splice_read"],
     "NOOP_LLSEEK_OFF":             ["noop_llseek"],
 
     "INIT_CRED_OFF":               ["init_cred"],
@@ -50,17 +61,18 @@ SYMBOLS = {
     "EMPTY_ZERO_PAGE_OFF":         ["empty_zero_page"],
     "ROOT_TASK_GROUP_OFF":         ["root_task_group"],
     "SELINUX_BLOB_SIZES_OFF":      ["selinux_blob_sizes"],
-    "SELINUX_ENFORCING_OFF":       ["selinux_enforcing"],
+    "SELINUX_ENFORCING_OFF":       ["selinux_enforcing", "selinux_state"],
     "SECURITY_HOOK_HEADS_OFF":     ["security_hook_heads"],
     "KMALLOC_CACHES_OFF":          ["kmalloc_caches"],
     "ANON_PIPE_BUF_OPS_OFF":       ["anon_pipe_buf_ops"],
 
-    "SLIDE_RANDOM_BOOT_ID_DATA_OFF": ["random_boot_id_data", "boot_id_data"],
+    "SLIDE_RANDOM_BOOT_ID_DATA_OFF": ["random_boot_id_data", "boot_id_data",
+                                      "random_table"],
     "SLIDE_SYSCTL_BOOTID_OFF":       ["sysctl_bootid"],
     "SLIDE_LOGGERS_0_1_OFF":         ["loggers"],
     "SLIDE_NFULNL_LOGGER_OFF":       ["nfulnl_logger"],
 
-    "PANIC_SCRATCH_OFF":           ["panic_scratch"],
+    "PANIC_SCRATCH_OFF":           ["panic_scratch", "panic_buf"],
 }
 
 
@@ -116,6 +128,15 @@ def resolve(symtab, candidates):
     return None, None
 
 
+# 少数字段在符号表里只找得到「容器」符号，需要加一个固定的成员偏移。
+# 这些偏移来自结构体定义，与内核版本强相关。
+CONTAINER_FIXUPS = {
+    # 5.10: struct selinux_state { bool enforcing; ... }
+    # enforcing 是第一个成员（紧跟在 struct 头部之后），偏移 0
+    "SELINUX_ENFORCING_OFF": {"container": "selinux_state", "member_off": 0},
+}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--vmlinux")
@@ -163,6 +184,11 @@ def main():
         if addr is None:
             missing.append((field, cands))
             continue
+        # 若命中的是容器符号，加上成员偏移，并在注释里标注清楚
+        fixup = CONTAINER_FIXUPS.get(field)
+        if fixup and name == fixup["container"]:
+            addr += fixup["member_off"]
+            name = f"{fixup['container']}+{fixup['member_off']:#x}"
         off = addr - link_base
         if off < 0:
             print(f"警告: {name} 偏移为负 ({off:#x})，跳过", file=sys.stderr)
