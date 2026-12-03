@@ -321,6 +321,22 @@ jobs:
 
           echo "=== 产物 ==="
           ls -la ../out/ || true
+
+          # 同时导出完整符号表供分析缺失字段（MISSING 的那些需要人工确认
+          # 真实符号名：有的在 5.10 是 static，有的改名了）
+          echo "=== 导出符号表（用于排查 MISSING）==="
+          NM=$(command -v llvm-nm || command -v nm)
+          if [ -n "$NM" ]; then
+            VML=$(find . -maxdepth 2 -name vmlinux -type f | head -1)
+            if [ -n "$VML" ]; then
+              "$NM" --defined-only "$VML" 2>/dev/null | wc -l | xargs echo "符号总数:"
+              # 只保留可能与缺失字段相关的符号，避免 artifact 过大
+              "$NM" --defined-only "$VML" 2>/dev/null | \
+                grep -iE 'fops|selinux|enforc|splice|panic|boot_id|random|ashmem|loggers|nfulnl' \
+                > ../out/ghostlock_symbols_filtered.txt || true
+              wc -l ../out/ghostlock_symbols_filtered.txt || true
+            fi
+          fi
       - name: Collect artifacts
         run: |
           set -e
