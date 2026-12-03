@@ -331,10 +331,8 @@ jobs:
             if [ -n "$VML" ]; then
               "$NM" --defined-only "$VML" 2>/dev/null | wc -l | xargs echo "符号总数:"
               # 只保留可能与缺失字段相关的符号，避免 artifact 过大
-              "$NM" --defined-only "$VML" 2>/dev/null | \
-                grep -iE 'fops|selinux|enforc|splice|panic|boot_id|random|ashmem|loggers|nfulnl' \
-                > ../out/ghostlock_symbols_filtered.txt || true
-              wc -l ../out/ghostlock_symbols_filtered.txt || true
+              "$NM" --defined-only "$VML" 2>/dev/null > ../out/ghostlock_symbols_full.txt || true
+              wc -l ../out/ghostlock_symbols_full.txt || true
             fi
           fi
       - name: Collect artifacts
