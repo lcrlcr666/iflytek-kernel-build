@@ -91,21 +91,21 @@ DEVICES = [
         "branch": "android_9_kernel_UD710",
         "defconfig": "sa30_defconfig",
         "confidence": "medium",
-        "note": "SA30 系列；KALLSYMS_ALL 未确认",
+        "note": "SA30 系列；KALLSYMS_ALL=y 已实测",
     },
     {
         "device": "sa30pro",
         "branch": "android_9_kernel_UD710",
         "defconfig": "sa30pro_defconfig",
         "confidence": "medium",
-        "note": "SA30 Pro；KALLSYMS_ALL 未确认",
+        "note": "SA30 Pro；KALLSYMS_ALL=y 已实测",
     },
     {
         "device": "tx20",
         "branch": "android_9_kernel_UD710",
         "defconfig": "tx20_defconfig",
         "confidence": "medium",
-        "note": "TX20；KALLSYMS_ALL 未确认",
+        "note": "TX20；KALLSYMS_ALL=y 已实测",
     },
 
     # ── UD710 / Android 9（T10 分支）──
